@@ -1,9 +1,11 @@
 use std::collections::HashMap;
+use std::fs::File;
 use std::io;
 use std::mem::size_of;
 use std::net::{Ipv4Addr, SocketAddrV4, SocketAddrV6};
 use std::num::Wrapping;
-use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket, RawSocket};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsRawHandle, AsRawSocket, FromRawSocket, OwnedSocket, RawSocket};
 
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET6, FIONBIO, INVALID_SOCKET, IPPROTO_IPV6, IPV6_V6ONLY, SD_RECEIVE, SD_SEND, SOCK_STREAM,
@@ -11,13 +13,18 @@ use windows_sys::Win32::Networking::WinSock::{
     accept, bind, closesocket, connect, getpeername, getsockname, ioctlsocket, listen, recv, send,
     setsockopt, shutdown, socket,
 };
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo,
+    FileDispositionInfo, GetFileInformationByHandleEx, SetFileInformationByHandle,
+};
+use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_AF_UNIX;
 
 use crate::virtio::vsock::windows::sockaddr_storage::{
     SockaddrStorage, storage_to_winsock, winsock_to_storage,
 };
 
 use super::super::super::linux_errno::wsa_errno_to_linux;
-use super::super::defs;
 use super::super::defs::uapi;
 use super::super::muxer::{MuxerRx, push_packet};
 use super::super::packet::{TsiAcceptReq, TsiConnectReq, TsiGetnameRsp, TsiListenReq, VsockPacket};
@@ -25,8 +32,57 @@ use super::super::proxy::{
     AddressFamily, AsRawFd, NewProxyType, OwnedFd, Proxy, ProxyError, ProxyStatus, ProxyUpdate,
     RecvPkt, address_family_from_linux,
 };
-use super::super::tsi_wire::EIO;
+use super::super::tsi_wire::{EINVAL, EIO};
 use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
+
+pub(super) struct BoundUnixSocket(File);
+
+impl BoundUnixSocket {
+    fn open(path: &str) -> io::Result<Self> {
+        // Keep the entry from being replaced while this listener owns it.
+        let file = File::options()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileAttributeTagInfo,
+                (&mut tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if tag.ReparseTag != IO_REPARSE_TAG_AF_UNIX {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Self(file))
+    }
+}
+
+impl Drop for BoundUnixSocket {
+    fn drop(&mut self) {
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        if unsafe {
+            SetFileInformationByHandle(
+                self.0.as_raw_handle(),
+                FileDispositionInfo,
+                (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        } == 0
+        {
+            debug!(
+                "failed to remove closed UNIX socket: {}",
+                io::Error::last_os_error()
+            );
+        }
+    }
+}
 
 fn create_stream_socket(win_family: i32) -> Result<SOCKET, i32> {
     let sock = unsafe { socket(win_family, SOCK_STREAM, 0) };
@@ -226,25 +282,12 @@ fn try_listen(
         req.addr.clone()
     };
 
-    let unixsock_path = if effective_addr.family() == defs::LINUX_AF_UNIX {
-        effective_addr.unix_path().map(std::path::PathBuf::from)
-    } else {
-        None
+    let Some((sa_bytes, sa_len)) = storage_to_winsock(&effective_addr) else {
+        return -EINVAL;
     };
 
-    if let Some(path) = &unixsock_path
-        && let Err(e) = std::fs::remove_file(path)
-    {
-        debug!("error removing previous socket path: {e}");
-    }
-
-    let (sa_bytes, sa_len) = match storage_to_winsock(&effective_addr) {
-        Some(v) => v,
-        None => {
-            return -22; // LINUX_EINVAL
-        }
-    };
-
+    // Winsock cannot distinguish an abandoned path from a socket that is
+    // bound but has yet to listen. Keep existing entries intact.
     let bind_res = unsafe { bind(sock(proxy), sa_bytes.as_ptr() as *const SOCKADDR, sa_len) };
     if bind_res == SOCKET_ERROR {
         let e = unsafe { WSAGetLastError() };
@@ -255,7 +298,12 @@ fn try_listen(
         return listen_error(req.addr.family(), req.strict, e);
     }
 
-    proxy.unixsock_path = unixsock_path;
+    if let Some(path) = effective_addr.unix_path().filter(|path| !path.is_empty()) {
+        match BoundUnixSocket::open(path) {
+            Ok(socket_file) => proxy.bound_unix_socket = Some(socket_file),
+            Err(e) => debug!("cannot pin bound UNIX socket path for cleanup: {e}"),
+        }
+    }
 
     // Fixed: Constrain the network queue size utilizing the configuration parameters sent by the guest
     let clamped_backlog = req.backlog.clamp(0, 0x7fff_ffff);
@@ -474,5 +522,134 @@ pub(crate) fn process_event(proxy: &mut super::TsiStreamProxy, evset: EventSet) 
     ProxyUpdate {
         new_proxy: Some((proxy.peer_port, fd, proxy.family, NewProxyType::Tcp)),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::virtio::Queue;
+    use crate::virtio::vsock::defs::{LINUX_AF_UNIX, TSI_CONTROL_PORT, TSI_PROXY_PORT};
+    use crate::virtio::vsock::muxer_rxq::MuxerRxQ;
+    use crate::virtio::vsock::tsi_stream::TsiStreamProxy;
+    use crate::virtio::vsock::tsi_wire::EADDRINUSE;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use utils::epoll::Epoll;
+    use vm_memory::{GuestAddress, GuestMemoryMmap};
+    use windows_sys::Win32::Networking::WinSock::AF_UNIX;
+
+    struct TestPath {
+        dir: PathBuf,
+        socket: PathBuf,
+    }
+
+    impl TestPath {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("krun-{:08x}", rand::random::<u32>()));
+            fs::create_dir(&dir).unwrap();
+            let socket = dir.join("s");
+            Self { dir, socket }
+        }
+
+        fn request(&self) -> TsiListenReq {
+            let mut bytes = LINUX_AF_UNIX.to_le_bytes().to_vec();
+            bytes.extend_from_slice(self.socket.to_str().unwrap().as_bytes());
+            bytes.push(0);
+            TsiListenReq {
+                peer_port: 4000,
+                vm_port: 4001,
+                backlog: 1,
+                addr: SockaddrStorage::from_linux_bytes(&bytes, bytes.len() as u32).unwrap(),
+                strict: true,
+            }
+        }
+    }
+
+    impl Drop for TestPath {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.socket);
+            let _ = fs::remove_dir(&self.dir);
+        }
+    }
+
+    fn proxy(req: &TsiListenReq) -> TsiStreamProxy {
+        TsiStreamProxy::new(
+            1,
+            3,
+            LINUX_AF_UNIX,
+            TSI_PROXY_PORT,
+            req.peer_port,
+            TSI_CONTROL_PORT,
+            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 4096)]).unwrap(),
+            Arc::new(Mutex::new(Queue::new(8))),
+            Arc::new(Mutex::new(MuxerRxQ::new())),
+        )
+        .unwrap()
+    }
+
+    fn unix_socket() -> OwnedSocket {
+        let fd = unsafe { socket(AF_UNIX as i32, SOCK_STREAM, 0) };
+        assert_ne!(fd, INVALID_SOCKET, "Winsock error {}", unsafe {
+            WSAGetLastError()
+        });
+        unsafe { OwnedSocket::from_raw_socket(fd as RawSocket) }
+    }
+
+    fn assert_connects(req: &TsiListenReq) {
+        let client = unix_socket();
+        let (addr, len) = storage_to_winsock(&req.addr).unwrap();
+        let result =
+            unsafe { connect(client.as_raw_socket() as SOCKET, addr.as_ptr().cast(), len) };
+        assert_eq!(result, 0, "Winsock error {}", unsafe { WSAGetLastError() });
+    }
+
+    #[test]
+    fn unix_listen_preserves_regular_file() {
+        let _epoll = Epoll::new().unwrap();
+        let path = TestPath::new();
+        let req = path.request();
+        fs::write(&path.socket, b"sentinel").unwrap();
+
+        assert_eq!(try_listen(&mut proxy(&req), &req, &None), -EADDRINUSE);
+        assert_eq!(fs::read(&path.socket).unwrap(), b"sentinel");
+    }
+
+    #[test]
+    fn unix_listen_preserves_existing_socket() {
+        let _epoll = Epoll::new().unwrap();
+        let path = TestPath::new();
+        let req = path.request();
+        let listener = unix_socket();
+        let fd = listener.as_raw_socket() as SOCKET;
+        let (addr, len) = storage_to_winsock(&req.addr).unwrap();
+        assert_eq!(unsafe { bind(fd, addr.as_ptr().cast(), len) }, 0);
+
+        assert_eq!(try_listen(&mut proxy(&req), &req, &None), -EADDRINUSE);
+        assert_eq!(unsafe { listen(fd, req.backlog) }, 0);
+        assert_eq!(try_listen(&mut proxy(&req), &req, &None), -EADDRINUSE);
+        assert_connects(&req);
+
+        drop(listener);
+        assert_eq!(try_listen(&mut proxy(&req), &req, &None), -EADDRINUSE);
+        assert!(fs::symlink_metadata(&path.socket).is_ok());
+    }
+
+    #[test]
+    fn unix_listener_removes_its_socket_on_close() {
+        let _epoll = Epoll::new().unwrap();
+        let path = TestPath::new();
+        let req = path.request();
+        let mut listener = proxy(&req);
+        assert_eq!(try_listen(&mut listener, &req, &None), 0);
+        assert_connects(&req);
+
+        drop(listener);
+        assert_eq!(
+            fs::symlink_metadata(&path.socket).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(try_listen(&mut proxy(&req), &req, &None), 0);
     }
 }
