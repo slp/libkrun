@@ -252,7 +252,15 @@ pub fn test_cases() -> Vec<TestCase> {
         #[cfg(any(feature = "host", target_os = "linux"))]
         TestCase::new("vsock-guest-connect", Box::new(TestVsockGuestConnect)),
         #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new("vsock-guest-reconnect", Box::new(TestVsockGuestReconnect)),
+        TestCase::new(
+            "vsock-guest-reconnect",
+            Box::new(TestVsockGuestReconnect::GuestClose),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "vsock-guest-reconnect-host-close",
+            Box::new(TestVsockGuestReconnect::HostClose),
+        ),
         #[cfg(target_os = "linux")]
         TestCase::new("vsock-host-close", Box::new(TestVsockHostClose)),
         #[cfg(any(feature = "host", target_os = "linux"))]
